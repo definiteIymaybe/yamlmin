@@ -171,28 +171,23 @@ type duplicateFinder struct {
 	nodesByHash map[uint64][]*yaml.Node
 	isDuplicate map[uint64]bool        // tracks which hashes have duplicates
 	anchorNodes map[string]*anchorInfo // tracks anchors we create for cleanup
-	mapCounter  int
-	listCounter int
-	strCounter  int
+	anchorCounter int
 }
 
-// nextAnchorName returns a type-based anchor name like "list1", "map1", "str1", etc.
-func (df *duplicateFinder) nextAnchorName(node *yaml.Node) string {
-	switch node.Kind {
-	case yaml.SequenceNode:
-		df.listCounter++
-		return "list" + strconv.Itoa(df.listCounter)
-	case yaml.MappingNode:
-		df.mapCounter++
-		return "map" + strconv.Itoa(df.mapCounter)
-	case yaml.ScalarNode:
-		df.strCounter++
-		return "str" + strconv.Itoa(df.strCounter)
-	default:
-		// Fallback for unexpected types
-		df.mapCounter++
-		return "anchor" + strconv.Itoa(df.mapCounter)
+// nextAnchorName generates compact, unique names in bijective base 52.
+func (df *duplicateFinder) nextAnchorName(_ *yaml.Node) string {
+	const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	df.anchorCounter++
+	n := df.anchorCounter
+	var buf [32]byte
+	i := len(buf)
+	for n > 0 {
+		n--
+		i--
+		buf[i] = alphabet[n%len(alphabet)]
+		n /= len(alphabet)
 	}
+	return string(buf[i:])
 }
 
 func newDuplicateFinder(opts Options) *duplicateFinder {
