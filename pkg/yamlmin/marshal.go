@@ -14,12 +14,8 @@ import (
 	"bytes"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"hash/fnv"
-	"sort"
-	"strconv"
-	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -168,25 +164,6 @@ type aliasReplacement struct {
 	original *yaml.Node
 }
 
-var hasherPool = sync.Pool{
-	New: func() interface{} {
-		return fnv.New64a()
-	},
-}
-
-// kv pool for sorting map keys
-type kvPair struct {
-	key   *yaml.Node
-	value *yaml.Node
-}
-
-var kvSlicePool = sync.Pool{
-	New: func() interface{} {
-		s := make([]kvPair, 0, 16)
-		return &s
-	},
-}
-
 // duplicateFinder tracks duplicate YAML structures.
 type duplicateFinder struct {
 	minOccurrences int
@@ -201,6 +178,7 @@ type duplicateFinder struct {
 	anchorCounter int
 	candidateHashes map[*yaml.Node]uint64
 	candidateSizes map[*yaml.Node]int
+	metricsCache map[*yaml.Node]nodeMetrics
 }
 
 // nextAnchorName generates compact, unique names in bijective base 52.
@@ -250,6 +228,7 @@ func newDuplicateFinder(opts Options) *duplicateFinder {
 		anchorNodes:    make(map[string]*anchorInfo),
 		candidateHashes: make(map[*yaml.Node]uint64),
 		candidateSizes: make(map[*yaml.Node]int),
+		metricsCache: make(map[*yaml.Node]nodeMetrics),
 	}
 }
 
@@ -260,143 +239,41 @@ func (df *duplicateFinder) isDeadlineExceeded() bool {
 	return false
 }
 
-func (df *duplicateFinder) hashNode(node *yaml.Node, depth int) (uint64, error) {
-	h := hasherPool.Get().(interface {
-		Write([]byte) (int, error)
-		Sum64() uint64
-		Reset()
-	})
-	defer func() {
-		h.Reset()
-		hasherPool.Put(h)
-	}()
-
-	if err := df.writeNodeToHash(h, node, depth); err != nil {
-		return 0, err
-	}
-	return h.Sum64(), nil
+type nodeMetrics struct {
+	hash uint64
+	size int
+	height int
+	valid bool
 }
 
-var errLimitHit = errors.New("limit hit")
-
-func (df *duplicateFinder) writeNodeToHash(h interface{ Write([]byte) (int, error) }, node *yaml.Node, depth int) error {
-	if depth > df.maxDepth {
-		return errLimitHit
+// Compute subtree metrics once, independently of traversal depth.
+func (df *duplicateFinder) metrics(node *yaml.Node) nodeMetrics {
+	if m, ok := df.metricsCache[node]; ok { return m }
+	if node == nil || df.isDeadlineExceeded() { return nodeMetrics{} }
+	m := nodeMetrics{size: len(node.Value), valid: true}
+	if node.Kind == yaml.MappingNode && len(node.Content)/2 > df.maxWidth ||
+		node.Kind == yaml.SequenceNode && len(node.Content) > df.maxWidth {
+		return nodeMetrics{}
 	}
-	if df.isDeadlineExceeded() {
-		return errLimitHit
+	h := fnv.New64a()
+	var buf [8]byte
+	writeInt := func(v uint64) { binary.LittleEndian.PutUint64(buf[:], v); h.Write(buf[:]) }
+	writeString := func(v string) { writeInt(uint64(len(v))); h.Write([]byte(v)) }
+	writeInt(uint64(node.Kind))
+	writeString(node.Tag)
+	writeString(node.Value)
+	writeInt(uint64(len(node.Content)))
+	// Preserve mapping order: conservative equality also handles complex keys.
+	for _, child := range node.Content {
+		c := df.metrics(child)
+		if !c.valid { return nodeMetrics{} }
+		writeInt(c.hash)
+		m.size += c.size
+		if c.height+1 > m.height { m.height = c.height+1 }
 	}
-
-	if node == nil {
-		if _, err := h.Write([]byte("null")); err != nil {
-			return err
-		}
-		return nil
-	}
-
-	if _, err := h.Write([]byte{byte(node.Kind)}); err != nil {
-		return err
-	}
-	writeField := func(value string) {
-		var size [8]byte
-		binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
-		h.Write(size[:])
-		h.Write([]byte(value))
-	}
-	writeField(node.Tag)
-	writeField(strconv.Itoa(len(node.Content)))
-
-	switch node.Kind {
-	case yaml.DocumentNode:
-		for _, child := range node.Content {
-			if err := df.writeNodeToHash(h, child, depth); err != nil {
-				return err
-			}
-		}
-	case yaml.MappingNode:
-		// Cannot partially hash a map, must process all or fail to safeguard correctness
-		if len(node.Content)/2 > df.maxWidth {
-			return errLimitHit
-		}
-
-		// Get pooled slice
-		pairsPtr := kvSlicePool.Get().(*[]kvPair)
-		pairs := (*pairsPtr)[:0]
-
-		for i := 0; i < len(node.Content); i += 2 {
-			pairs = append(pairs, kvPair{node.Content[i], node.Content[i+1]})
-		}
-		sort.Slice(pairs, func(i, j int) bool {
-			return pairs[i].key.Value < pairs[j].key.Value
-		})
-
-		for _, p := range pairs {
-			if err := df.writeNodeToHash(h, p.key, depth+1); err != nil {
-				*pairsPtr = pairs[:0]
-				kvSlicePool.Put(pairsPtr)
-				return err
-			}
-			if err := df.writeNodeToHash(h, p.value, depth+1); err != nil {
-				*pairsPtr = pairs[:0]
-				kvSlicePool.Put(pairsPtr)
-				return err
-			}
-		}
-
-		// Return slice to pool
-		*pairsPtr = pairs[:0]
-		kvSlicePool.Put(pairsPtr)
-	case yaml.SequenceNode:
-		if len(node.Content) > df.maxWidth {
-			return errLimitHit
-		}
-		for _, child := range node.Content {
-			if err := df.writeNodeToHash(h, child, depth+1); err != nil {
-				return err
-			}
-		}
-	case yaml.ScalarNode:
-		writeField(node.Value)
-	case yaml.AliasNode:
-		if node.Alias != nil {
-			if err := df.writeNodeToHash(h, node.Alias, depth+1); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
-}
-
-func (df *duplicateFinder) estimateSize(node *yaml.Node, depth int) int {
-	if depth > df.maxDepth {
-		return 0 // Stop counting at max depth
-	}
-	if node == nil {
-		return 0
-	}
-
-	size := len(node.Value)
-	switch node.Kind {
-	case yaml.MappingNode:
-		for i := 0; i < len(node.Content); i++ {
-			if i/2 >= df.maxWidth {
-				break
-			}
-			size += df.estimateSize(node.Content[i], depth+1)
-		}
-	case yaml.SequenceNode:
-		for i, child := range node.Content {
-			if i >= df.maxWidth {
-				break
-			}
-			size += df.estimateSize(child, depth+1)
-		}
-	default:
-		for _, child := range node.Content {
-			size += df.estimateSize(child, depth+1)
-		}
-	}
-	return size
+	m.hash = h.Sum64()
+	df.metricsCache[node] = m
+	return m
 }
 
 func (df *duplicateFinder) shouldAnchor(node *yaml.Node, depth int) bool {
@@ -408,7 +285,8 @@ func (df *duplicateFinder) shouldAnchor(node *yaml.Node, depth int) bool {
 	} else if node.Kind != yaml.MappingNode && node.Kind != yaml.SequenceNode {
 		return false
 	}
-	return df.estimateSize(node, depth) >= df.minSize
+	m := df.metrics(node)
+	return m.valid && depth+m.height <= df.maxDepth && m.size >= df.minSize
 }
 
 func (df *duplicateFinder) scanNode(node *yaml.Node, depth int) {
@@ -421,11 +299,10 @@ func (df *duplicateFinder) scanNode(node *yaml.Node, depth int) {
 
 	if df.shouldAnchor(node, depth) {
 		// If hashing fails (due to limits), we just skip this node as a duplicate candidate
-		if hash, err := df.hashNode(node, depth); err == nil {
-			df.nodesByHash[hash] = append(df.nodesByHash[hash], node)
-			df.candidateHashes[node] = hash
-			df.candidateSizes[node] = df.estimateSize(node, depth)
-		}
+		m := df.metrics(node)
+		df.nodesByHash[m.hash] = append(df.nodesByHash[m.hash], node)
+		df.candidateHashes[node] = m.hash
+		df.candidateSizes[node] = m.size
 	}
 
 	switch node.Kind {
