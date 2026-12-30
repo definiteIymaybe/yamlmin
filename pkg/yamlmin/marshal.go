@@ -13,6 +13,7 @@ package yamlmin
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -270,6 +271,14 @@ func (df *duplicateFinder) writeNodeToHash(h interface{ Write([]byte) (int, erro
 	if _, err := h.Write([]byte{byte(node.Kind)}); err != nil {
 		return err
 	}
+	writeField := func(value string) {
+		var size [8]byte
+		binary.LittleEndian.PutUint64(size[:], uint64(len(value)))
+		h.Write(size[:])
+		h.Write([]byte(value))
+	}
+	writeField(node.Tag)
+	writeField(strconv.Itoa(len(node.Content)))
 
 	switch node.Kind {
 	case yaml.DocumentNode:
@@ -296,7 +305,9 @@ func (df *duplicateFinder) writeNodeToHash(h interface{ Write([]byte) (int, erro
 		})
 
 		for _, p := range pairs {
-			if _, err := h.Write([]byte(p.key.Value)); err != nil {
+			if err := df.writeNodeToHash(h, p.key, depth+1); err != nil {
+				*pairsPtr = pairs[:0]
+				kvSlicePool.Put(pairsPtr)
 				return err
 			}
 			if err := df.writeNodeToHash(h, p.value, depth+1); err != nil {
@@ -319,9 +330,7 @@ func (df *duplicateFinder) writeNodeToHash(h interface{ Write([]byte) (int, erro
 			}
 		}
 	case yaml.ScalarNode:
-		if _, err := h.Write([]byte(node.Value)); err != nil {
-			return err
-		}
+		writeField(node.Value)
 	case yaml.AliasNode:
 		if node.Alias != nil {
 			if err := df.writeNodeToHash(h, node.Alias, depth+1); err != nil {
