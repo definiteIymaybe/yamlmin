@@ -17,3 +17,34 @@ jobs:
       - run: go vet ./...
       - run: go test -race ./...
       - run: go test ./... -run '^$' -bench . -benchmem -count=3
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: candidate
+      - uses: actions/checkout@v4
+        with:
+          repository: glennpratt/yamlmin
+          ref: main
+          path: upstream
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: candidate/go.mod
+          cache-dependency-path: |
+            candidate/go.sum
+            upstream/go.sum
+      - name: Benchmark upstream and candidate on the same runner
+        run: |
+          cp candidate/pkg/yamlmin/deduplication_regression_test.go /tmp/regression.go
+          sed -n '/^func BenchmarkRepeatedMappings/,/^}/p' /tmp/regression.go > /tmp/benchmark-body
+          printf 'package yamlmin\nimport ("fmt"; "testing")\n' > upstream/pkg/yamlmin/comparison_benchmark_test.go
+          cat /tmp/benchmark-body >> upstream/pkg/yamlmin/comparison_benchmark_test.go
+          for variant in upstream candidate; do
+            echo "## $variant" >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            (cd "$variant" && go test ./pkg/yamlmin -run '^$' -bench 'Benchmark(Marshal|K8sMarshal|OutputSize|RepeatedMappings)$' -benchmem -count=5) | tee "$variant.txt"
+            cat "$variant.txt" >> "$GITHUB_STEP_SUMMARY"
+            echo '~~~' >> "$GITHUB_STEP_SUMMARY"
+            (cd "$variant" && go build ./...)
+          done
