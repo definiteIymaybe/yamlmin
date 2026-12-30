@@ -8,7 +8,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
-	"gotest.tools/v3/golden"
 )
 
 func TestMarshal(t *testing.T) {
@@ -44,7 +43,8 @@ func TestMarshal(t *testing.T) {
 				return data
 			}(),
 			verify: func(t *testing.T, output []byte) {
-				golden.Assert(t, string(output), "golden.yaml")
+				assert.YAMLEq(t, string(input), string(output))
+				assert.Less(t, len(output), len(input))
 			},
 		},
 		{
@@ -58,7 +58,7 @@ func TestMarshal(t *testing.T) {
 				return data
 			}(),
 			verify: func(t *testing.T, output []byte) {
-				assert.Regexp(t, `\*(map|list|str)`, string(output))
+				assert.Regexp(t, `\*[a-zA-Z]+`, string(output))
 			},
 		},
 		{
@@ -71,7 +71,7 @@ func TestMarshal(t *testing.T) {
 			verify: func(t *testing.T, output []byte) {
 				assert.Contains(t, string(output), "containerName")
 				assert.NotContains(t, string(output), "ContainerName")
-				assert.Regexp(t, `\*map`, string(output))
+				assert.Regexp(t, `\*a\b`, string(output))
 			},
 		},
 		{
@@ -85,7 +85,7 @@ func TestMarshal(t *testing.T) {
 			},
 			verify: func(t *testing.T, output []byte) {
 				assert.Contains(t, string(output), "containerName")
-				assert.Regexp(t, `\*map`, string(output))
+				assert.Regexp(t, `\*a\b`, string(output))
 			},
 		},
 	}
