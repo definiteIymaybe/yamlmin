@@ -12,8 +12,8 @@ package yamlmin
 
 import (
 	"bytes"
-	"encoding/json"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
@@ -100,8 +100,16 @@ func K8sMarshalWithOptions(in interface{}, opts Options) ([]byte, error) {
 }
 
 func marshalNode(root *yaml.Node, opts Options) ([]byte, error) {
+	baseline, err := encodeNode(root, opts)
+	if err != nil { return nil, err }
 	process(root, opts)
+	output, err := encodeNode(root, opts)
+	if err != nil { return nil, err }
+	if len(output) >= len(baseline) { return baseline, nil }
+	return output, nil
+}
 
+func encodeNode(root *yaml.Node, opts Options) ([]byte, error) {
 	indent := opts.Indent
 	if indent <= 0 {
 		indent = 2
@@ -120,7 +128,18 @@ func marshalNode(root *yaml.Node, opts Options) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+func hasExistingAnchors(node *yaml.Node) bool {
+	if node == nil { return false }
+	if node.Anchor != "" || node.Kind == yaml.AliasNode { return true }
+	for _, child := range node.Content {
+		if hasExistingAnchors(child) { return true }
+	}
+	return false
+}
+
 func process(root *yaml.Node, opts Options) {
+	// Preserve existing anchor graphs rather than rewriting their targets.
+	if hasExistingAnchors(root) { return }
 	df := newDuplicateFinder(opts)
 	if opts.TimeLimit > 0 {
 		df.deadline = time.Now().Add(opts.TimeLimit)
@@ -132,13 +151,21 @@ func process(root *yaml.Node, opts Options) {
 	visited := make(map[uint64]*yaml.Node)
 	df.replaceWithAliases(root, visited, 0)
 
-	df.removeUnusedAnchors()
+	df.removeUnprofitableAnchors()
 }
 
 // anchorInfo tracks an anchor node and its reference count.
 type anchorInfo struct {
 	node     *yaml.Node
 	refCount int
+	originals []aliasReplacement
+	size int
+}
+
+type aliasReplacement struct {
+	parent *yaml.Node
+	index int
+	original *yaml.Node
 }
 
 var hasherPool = sync.Pool{
@@ -172,6 +199,8 @@ type duplicateFinder struct {
 	isDuplicate map[uint64]bool        // tracks which hashes have duplicates
 	anchorNodes map[string]*anchorInfo // tracks anchors we create for cleanup
 	anchorCounter int
+	candidateHashes map[*yaml.Node]uint64
+	candidateSizes map[*yaml.Node]int
 }
 
 // nextAnchorName generates compact, unique names in bijective base 52.
@@ -219,6 +248,8 @@ func newDuplicateFinder(opts Options) *duplicateFinder {
 		nodesByHash:    make(map[uint64][]*yaml.Node),
 		isDuplicate:    make(map[uint64]bool),
 		anchorNodes:    make(map[string]*anchorInfo),
+		candidateHashes: make(map[*yaml.Node]uint64),
+		candidateSizes: make(map[*yaml.Node]int),
 	}
 }
 
@@ -392,6 +423,8 @@ func (df *duplicateFinder) scanNode(node *yaml.Node, depth int) {
 		// If hashing fails (due to limits), we just skip this node as a duplicate candidate
 		if hash, err := df.hashNode(node, depth); err == nil {
 			df.nodesByHash[hash] = append(df.nodesByHash[hash], node)
+			df.candidateHashes[node] = hash
+			df.candidateSizes[node] = df.estimateSize(node, depth)
 		}
 	}
 
@@ -419,97 +452,57 @@ func (df *duplicateFinder) scanNode(node *yaml.Node, depth int) {
 
 func (df *duplicateFinder) markDuplicates() {
 	for hash, nodes := range df.nodesByHash {
-		if len(nodes) >= df.minOccurrences {
+		if len(nodes) >= df.minOccurrences && anchorSavings(df.candidateSizes[nodes[0]], 1, len(nodes)-1) > 0 {
 			df.isDuplicate[hash] = true
 		}
 	}
 }
 
+// anchorSavings estimates net bytes saved using the actual anchor name length.
+func anchorSavings(size, nameLength, references int) int {
+	return references*(size-nameLength-1) - (nameLength+2)
+}
+
 func (df *duplicateFinder) replaceWithAliases(node *yaml.Node, visited map[uint64]*yaml.Node, depth int) {
-	if depth > df.maxDepth || df.isDeadlineExceeded() {
+	if node == nil || depth > df.maxDepth || df.isDeadlineExceeded() { return }
+	if node.Kind == yaml.DocumentNode {
+		for _, child := range node.Content { df.replaceWithAliases(child, visited, depth) }
 		return
 	}
-	if node == nil {
-		return
-	}
-
+	start, step := 0, 1
 	switch node.Kind {
-	case yaml.DocumentNode:
-		for _, child := range node.Content {
-			df.replaceWithAliases(child, visited, depth)
-		}
-	case yaml.MappingNode:
-		for i := 1; i < len(node.Content); i += 2 {
-			if i/2 >= df.maxWidth {
-				break
-			}
-			value := node.Content[i]
-
-			if df.shouldAnchor(value, depth) {
-				// If hash fails, we can't safely replace, so skip
-				if hash, err := df.hashNode(value, depth); err == nil {
-					if firstNode, exists := visited[hash]; exists && firstNode.Anchor != "" {
-						if value != firstNode {
-							aliasNode := &yaml.Node{
-								Kind:  yaml.AliasNode,
-								Value: firstNode.Anchor,
-								Alias: firstNode,
-							}
-							node.Content[i] = aliasNode
-							df.anchorNodes[firstNode.Anchor].refCount++
-							continue
-						}
-					} else if !exists {
-						// Only create anchor if this hash has duplicates
-						if df.isDuplicate[hash] {
-							value.Anchor = df.nextAnchorName(value)
-							df.anchorNodes[value.Anchor] = &anchorInfo{node: value, refCount: 0}
-							visited[hash] = value
-						}
-					}
-				}
-			}
-
-			df.replaceWithAliases(value, visited, depth+1)
-		}
+	case yaml.MappingNode: start, step = 1, 2
 	case yaml.SequenceNode:
-		for i, child := range node.Content {
-			if i >= df.maxWidth {
-				break
-			}
-			if df.shouldAnchor(child, depth) {
-				if hash, err := df.hashNode(child, depth); err == nil {
-					if firstNode, exists := visited[hash]; exists && firstNode.Anchor != "" {
-						if child != firstNode {
-							aliasNode := &yaml.Node{
-								Kind:  yaml.AliasNode,
-								Value: firstNode.Anchor,
-								Alias: firstNode,
-							}
-							node.Content[i] = aliasNode
-							df.anchorNodes[firstNode.Anchor].refCount++
-							continue
-						}
-					} else if !exists {
-						if df.isDuplicate[hash] {
-							child.Anchor = df.nextAnchorName(child)
-							df.anchorNodes[child.Anchor] = &anchorInfo{node: child, refCount: 0}
-							visited[hash] = child
-						}
-					}
+	default: return
+	}
+	for i := start; i < len(node.Content) && i/step < df.maxWidth; i += step {
+		child := node.Content[i]
+		if hash, ok := df.candidateHashes[child]; ok && df.isDuplicate[hash] {
+			if first, exists := visited[hash]; exists {
+				if child != first {
+					node.Content[i] = &yaml.Node{Kind: yaml.AliasNode, Value: first.Anchor, Alias: first}
+					info := df.anchorNodes[first.Anchor]
+					info.refCount++
+					info.originals = append(info.originals, aliasReplacement{node, i, child})
+					continue
 				}
+			} else {
+				child.Anchor = df.nextAnchorName(child)
+				df.anchorNodes[child.Anchor] = &anchorInfo{node: child, size: df.candidateSizes[child]}
+				visited[hash] = child
 			}
-
-			df.replaceWithAliases(child, visited, depth+1)
 		}
+		df.replaceWithAliases(child, visited, depth+1)
 	}
 }
 
-// removeUnusedAnchors clears anchors that have no aliases pointing to them.
-// Uses O(m) map iteration instead of O(n) tree traversal.
-func (df *duplicateFinder) removeUnusedAnchors() {
-	for _, info := range df.anchorNodes {
-		if info.refCount == 0 {
+// Use effective references after parent replacements, not raw subtree counts.
+func (df *duplicateFinder) removeUnprofitableAnchors() {
+	for name, info := range df.anchorNodes {
+		if info.refCount < df.minOccurrences-1 || anchorSavings(info.size, len(name), info.refCount) <= 0 {
+			for _, replacement := range info.originals {
+				replacement.parent.Content[replacement.index] = replacement.original
+			}
 			info.node.Anchor = ""
 		}
 	}
