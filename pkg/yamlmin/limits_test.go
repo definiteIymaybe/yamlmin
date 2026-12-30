@@ -63,8 +63,8 @@ func TestLimits(t *testing.T) {
 				require.NoError(t, err)
 				outputStr := string(out)
 
-				assert.Contains(t, outputStr, "&str")
-				assert.Equal(t, 1, strings.Count(outputStr, "&str"))
+				assert.Contains(t, outputStr, "&a")
+				assert.Equal(t, 1, strings.Count(outputStr, "&a"))
 				assert.Contains(t, outputStr, "long_string_deep")
 
 				var roundtrip interface{}
@@ -85,7 +85,7 @@ func TestLimits(t *testing.T) {
 				require.NoError(t, err)
 				outputStr := string(out)
 
-				assert.Equal(t, 1, strings.Count(outputStr, "&str"))
+				assert.Equal(t, 1, strings.Count(outputStr, "&a"))
 
 				var roundtrip interface{}
 				require.NoError(t, yaml.Unmarshal(out, &roundtrip))
