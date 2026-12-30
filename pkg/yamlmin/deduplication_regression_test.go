@@ -48,3 +48,33 @@ func BenchmarkRepeatedMappings(b *testing.B) {
   b.ReportMetric(float64(len(output)), "output-B")
  }
 }
+
+func TestNoExpansion(t *testing.T) {
+ for _, input := range []interface{}{
+  []string{"x", "x", "y", "y"},
+  []string{"abc", "abc", "abc"},
+  []interface{}{map[string]string{"key":"repeated"}, map[string]string{"key":"repeated"}},
+ } {
+  opts := DefaultOptions()
+  opts.MinSize = 1
+  var root yaml.Node
+  if err := root.Encode(input); err != nil { t.Fatal(err) }
+  baseline, err := encodeNode(&root, opts)
+  if err != nil { t.Fatal(err) }
+  output, err := MarshalWithOptions(input, opts)
+  if err != nil { t.Fatal(err) }
+  if len(output) > len(baseline) { t.Fatalf("expanded: %d > %d", len(output), len(baseline)) }
+  var a, b interface{}
+  if err := yaml.Unmarshal(baseline, &a); err != nil { t.Fatal(err) }
+  if err := yaml.Unmarshal(output, &b); err != nil { t.Fatal(err) }
+  if !reflect.DeepEqual(a,b) { t.Fatalf("semantic mismatch: %s", output) }
+ }
+}
+
+func TestAnchorSavings(t *testing.T) {
+ for _, c := range []struct{ size, name, refs, want int }{
+  {2,1,100,-3}, {3,1,4,1}, {6,1,1,1}, {6,2,1,-1},
+ } {
+  if got := anchorSavings(c.size,c.name,c.refs); got != c.want { t.Fatalf("%+v: got %d", c, got) }
+ }
+}
